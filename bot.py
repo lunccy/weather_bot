@@ -2,13 +2,19 @@ import asyncio
 import logging
 import requests
 import json
+import sqlite3
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from PIL import Image, ImageDraw, ImageFont
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
 from aiogram.filters import Command
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
+import os
+from dotenv import load_dotenv
 
-TOKEN = "9269175173:AAE1_OPadq_zL2OUnOlBtc49gBd2tqMHdMw"
-
+load_dotenv() # Загружаем переменные из файла .env
+TOKEN = os.getenv("BOT_TOKEN") # Берем токен оттуда
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 last_viewed_city = "Москва" # Город по умолчанию
@@ -42,6 +48,33 @@ def load_favorites():
 def save_favorites(favorites):
     with open("favorites.json", "w", encoding="utf-8") as f:
         json.dump(favorites, f, ensure_ascii=False, indent=2)
+
+        # --- БАЗА ДАННЫХ ДЛЯ ПОДПИСОК ---
+def init_db():
+    conn = sqlite3.connect("weather_bot.db")
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS subscriptions (
+            user_id INTEGER PRIMARY KEY,
+            city_name TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+def add_subscription(user_id, city_name):
+    conn = sqlite3.connect("weather_bot.db")
+    cursor = conn.cursor()
+    cursor.execute("INSERT OR REPLACE INTO subscriptions (user_id, city_name) VALUES (?, ?)", (user_id, city_name))
+    conn.commit()
+    conn.close()
+
+def remove_subscription(user_id):
+    conn = sqlite3.connect("weather_bot.db")
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM subscriptions WHERE user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
 
 # --- ОСНОВНЫЕ ФУНКЦИИ БОТА ---
 @dp.message(Command("start"))
@@ -455,10 +488,11 @@ async def get_weather(message: types.Message, city: str = None):
             [
                 InlineKeyboardButton(text="🌍 Моя гео", callback_data=f"get_geo_{city_name}"),
                 InlineKeyboardButton(text="📋 Мои избранные", callback_data=f"show_favorites_{city_name}")
+            ],
+            [
+                InlineKeyboardButton(text="🔔 Подписаться на утро", callback_data=f"sub_{city_name}")
             ]
         ]
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
 
         keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
 
@@ -700,6 +734,25 @@ async def handle_callback(callback: types.CallbackQuery):
         await callback.message.delete()
         await get_weather(callback.message, city_name)
 
+    elif data.startswith("sub_"):
+        city_name = data.replace("sub_", "")
+        user_id = callback.from_user.id
+        
+        add_subscription(user_id, city_name)
+        await callback.answer("Вы подписаны! 🌅", show_alert=True)
+        
+        # Кнопка отписки
+        unsubscribe_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔕 Отписаться", callback_data="unsub")]
+        ])
+        await callback.message.answer(f"Отлично! Я буду присылать погоду для **{city_name}** каждый день в 8:00 утра.", reply_markup=unsubscribe_kb)
+
+    elif data == "unsub":
+        user_id = callback.from_user.id
+        remove_subscription(user_id)
+        await callback.answer("Вы отписались от рассылки.", show_alert=True)
+        await callback.message.delete()
+
     elif data == "noop":
         await callback.answer("Тут пока пусто.")
 
@@ -738,8 +791,78 @@ async def handle_callback(callback: types.CallbackQuery):
             reply_markup=kb
         )
 
+async def send_weather_to_user(user_id, city_name):
+    try:
+        # 1. Получаем координаты
+        geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={city_name}&count=1&language=ru&format=json"
+        geo_response = requests.get(geo_url, timeout=10)
+        geo_data = geo_response.json()
+
+        if "results" not in geo_data or len(geo_data["results"]) == 0:
+            return False # Город не найден
+
+        location = geo_data["results"][0]
+        lat, lon = location["latitude"], location["longitude"]
+        display_name = location["name"]
+
+        # 2. Получаем погоду
+        weather_url = (
+            f"https://api.open-meteo.com/v1/forecast?"
+            f"latitude={lat}&longitude={lon}"
+            f"&current=temperature_2m,apparent_temperature,weather_code,is_day"
+            f"&timezone=auto"
+        )
+        weather_data = requests.get(weather_url, timeout=10).json()
+        
+        current = weather_data["current"]
+        temp = current["temperature_2m"]
+        feels_like = current["apparent_temperature"]
+        code = current["weather_code"]
+        is_day = current["is_day"]
+        weather_desc = get_weather_description(code)
+
+        # 3. Генерируем картинку
+        image_path = create_weather_image(display_name, temp, feels_like, weather_desc, code, is_day)
+
+        if image_path:
+            from aiogram.types import FSInputFile
+            photo = FSInputFile(image_path)
+            
+            # Отправляем напрямую пользователю по его ID
+            await bot.send_photo(
+                chat_id=user_id,
+                photo=photo,
+                caption=f"Доброе утро! ☀️\nПогода в городе <b>{display_name}</b>",
+                parse_mode="HTML"
+            )
+            import os
+            os.remove(image_path)
+            return True
+    except Exception as e:
+        print(f"Ошибка при отправке рассылки для {city_name}: {e}")
+        return False
+
+async def send_morning_weather():
+    print("Запущена утренняя рассылка...")
+    conn = sqlite3.connect("weather_bot.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT user_id, city_name FROM subscriptions")
+    subs = cursor.fetchall()
+    conn.close()
+
+    for user_id, city_name in subs:
+        # Вызываем нашу новую функцию для каждого подписчика
+        await send_weather_to_user(user_id, city_name)
+
 # --- ЗАПУСК ---
 async def main():
+    init_db() # Инициализируем БД
+    
+    # Настраиваем таймер (на 8 утра)
+    scheduler = AsyncIOScheduler()
+    scheduler.add_job(send_morning_weather, 'cron', hour=8, minute=0)
+    scheduler.start()
+    
     print("Бот запущен! Напиши ему в Telegram.")
     await dp.start_polling(bot)
 
