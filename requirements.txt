@@ -1,0 +1,6 @@
+aiogram
+requests
+Pillow
+apscheduler
+python-dotenv
+aiohttp

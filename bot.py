@@ -855,16 +855,37 @@ async def send_morning_weather():
         await send_weather_to_user(user_id, city_name)
 
 # --- ЗАПУСК ---
-async def main():
-    init_db() # Инициализируем БД
+from aiohttp import web # Добавь этот импорт в самом верху, если его нет
+
+async def web_server():
+    async def handle(request):
+        return web.Response(text="Bot is alive!")
     
-    # Настраиваем таймер (на 8 утра)
+    app = web.Application()
+    app.router.add_get("/", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    # Render сам подставит нужный порт в переменную PORT
+    port = int(os.environ.get("PORT", 8080))
+    site = web.TCPSite(runner, '0.0.0.0', port)
+    await site.start()
+
+async def main():
+    init_db()
+    
     scheduler = AsyncIOScheduler()
     scheduler.add_job(send_morning_weather, 'cron', hour=8, minute=0)
     scheduler.start()
     
-    print("Бот запущен! Напиши ему в Telegram.")
-    await dp.start_polling(bot)
+    # Запускаем веб-сервер и бота одновременно
+    await asyncio.gather(
+        web_server(),
+        dp.start_polling(bot)
+    )
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(main())
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
